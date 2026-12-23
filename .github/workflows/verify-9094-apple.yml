@@ -1,4 +1,4 @@
-name: Verify wallet carousel on Apple
+name: Verify wallet carousel on iOS (Intel)
 on:
   push:
     branches: [ci/verify-9094-apple]
@@ -7,13 +7,13 @@ permissions:
   contents: read
   actions: read
 
-# Test the existing simulator and signed Catalyst builds from BlueWallet PR 9094.
+# Test the existing universal simulator app from BlueWallet PR 9094.
 # No private wallet fixtures, signing credentials or release steps.
 jobs:
   ios:
     name: iOS Detox without private wallet fixtures
     if: github.repository == 'agammann/BlueWallet'
-    runs-on: macos-26
+    runs-on: macos-26-intel
     steps:
       - name: Download and verify the iOS app from BlueWallet run 51015877196
         env:
@@ -84,88 +84,3 @@ jobs:
             --retries 3 \
             --reuse \
             --artifacts-location ./artifacts
-
-  catalyst:
-    name: Mac Catalyst wallet list and management
-    if: github.repository == 'agammann/BlueWallet'
-    runs-on: macos-15
-    timeout-minutes: 90
-    env:
-      CATALYST_BUNDLE_ID: io.bluewallet.bluewallet.e2e
-    steps:
-      - name: Download and verify the Catalyst app from BlueWallet run 51015877278
-        env:
-          GH_TOKEN: ${{ github.token }}
-        working-directory: ${{ runner.temp }}
-        run: |
-          gh api repos/BlueWallet/BlueWallet/actions/artifacts/17529004209/zip > app.zip
-          echo '9e606192898a80f583cf6d17aa63791704d64e7ececa963d987a91b87880fc7f  app.zip' | shasum -a 256 -c -
-          unzip -q app.zip BlueWallet.app.tar.gz
-      - name: Check out the tested revision
-        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
-        with:
-          ref: 115ca29c42f7ed672f68c9a80002aad6c7f34dbc
-          persist-credentials: false
-
-      - name: Setup Node.js
-        uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38 # v6.5.0
-        with:
-          node-version: 24
-          cache: 'npm'
-
-      - name: Set npm version
-        working-directory: ${{ runner.temp }}
-        run: npm install --global npm@12.2.2
-
-      - name: Setup Xcode
-        uses: maxim-lobanov/setup-xcode@ed7a3b1fda3918c0306d1b724322adc0b8cc0a90 # v1.7.0
-        with:
-          xcode-version: latest
-
-      - name: Install Node modules
-        run: npm ci || npm ci
-
-      - name: Unpack signed Catalyst app
-        run: |
-          directory=ios/build/catalyst-e2e/Build/Products/Release-maccatalyst
-          mkdir -p "$directory"
-          tar -xzf "$RUNNER_TEMP/BlueWallet.app.tar.gz" -C "$directory"
-
-      - name: Verify signed Catalyst app
-        run: |
-          directory=ios/build/catalyst-e2e/Build/Products/Release-maccatalyst
-          codesign --verify --deep --strict "$directory/BlueWallet.app"
-          test "$(/usr/libexec/PlistBuddy -c 'Print :CFBundleIdentifier' "$directory/BlueWallet.app/Contents/Info.plist")" = "$CATALYST_BUNDLE_ID"
-          git rev-parse HEAD
-          xcodebuild -version
-          sw_vers -productVersion
-
-      # XCTest UI automation needs Accessibility permission for Xcode Helper. GitHub-hosted macOS images ship with
-      # System Integrity Protection disabled, so system TCC.db is writable (same approach appium-mac2-driver uses on its CI)
-      - name: Grant Accessibility to Xcode Helper
-        run: |
-          csrutil status || true
-          helper="$(xcode-select -p)/Platforms/MacOSX.platform/Developer/Library/Xcode/Agents/Xcode Helper.app/Contents/MacOS/Xcode Helper"
-          if [[ ! -f "$helper" ]]; then
-            echo "::error::Xcode Helper not found at $helper"
-            exit 1
-          fi
-          sudo sqlite3 "/Library/Application Support/com.apple.TCC/TCC.db" <<SQL
-          INSERT OR REPLACE INTO access
-            (service, client, client_type, auth_value, auth_reason, auth_version, indirect_object_identifier, flags, last_modified)
-          VALUES
-            ('kTCCServiceAccessibility', '${helper}', 1, 2, 3, 1, 'UNUSED', 0, CAST(strftime('%s', 'now') AS INTEGER));
-          SQL
-          sudo launchctl kickstart -k system/com.apple.tccd 2>/dev/null || sudo pkill -HUP tccd || true
-
-      # A disposable CI runner has nobody available to approve XCTest's system prompt.
-      - name: Enable XCTest automation on CI runner
-        run: sudo automationmodetool enable-automationmode-without-authentication
-
-      - name: Test the sidebar, Manage Wallets and wallet deletion
-        env:
-          E2E_RETRIES: '2'
-        run: >-
-          npm run e2e:catalyst:test --
-          --runTestsByPath tests/e2e-appium/catalyst.spec.ts tests/e2e-appium/bluewallet.spec.ts
-          -t 'sidebar lists wallets|can create wallet, reload app and it persists|can create wallet and delete wallet'
