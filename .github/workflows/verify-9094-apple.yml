@@ -1,4 +1,4 @@
-name: Verify wallet carousel on iOS (Intel)
+name: Verify Catalyst wallet list on macOS 26
 on:
   push:
     branches: [ci/verify-9094-apple]
@@ -7,21 +7,24 @@ permissions:
   contents: read
   actions: read
 
-# Test the existing universal simulator app from BlueWallet PR 9094.
+# Test the existing signed Catalyst build from BlueWallet PR 9094.
 # No private wallet fixtures, signing credentials or release steps.
 jobs:
-  ios:
-    name: iOS Detox without private wallet fixtures
+  catalyst:
+    name: Mac Catalyst wallet list and management
     if: github.repository == 'agammann/BlueWallet'
-    runs-on: macos-26-intel
+    runs-on: macos-26
+    timeout-minutes: 90
+    env:
+      CATALYST_BUNDLE_ID: io.bluewallet.bluewallet.e2e
     steps:
-      - name: Download and verify the iOS app from BlueWallet run 51015877196
+      - name: Download and verify the Catalyst app from BlueWallet run 51015877278
         env:
           GH_TOKEN: ${{ github.token }}
         working-directory: ${{ runner.temp }}
         run: |
-          gh api repos/BlueWallet/BlueWallet/actions/artifacts/17530162702/zip > app.zip
-          echo '3c4cfc8b65a7682dd3890b5a71a493ed83caac056cceb3e4caf27676e62e66b4  app.zip' | shasum -a 256 -c -
+          gh api repos/BlueWallet/BlueWallet/actions/artifacts/17529004209/zip > app.zip
+          echo '9e606192898a80f583cf6d17aa63791704d64e7ececa963d987a91b87880fc7f  app.zip' | shasum -a 256 -c -
           unzip -q app.zip BlueWallet.app.tar.gz
       - name: Check out the tested revision
         uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
@@ -39,48 +42,55 @@ jobs:
         working-directory: ${{ runner.temp }}
         run: npm install --global npm@12.2.2
 
-      - name: Install Node dependencies
+      - name: Setup Xcode
+        uses: maxim-lobanov/setup-xcode@ed7a3b1fda3918c0306d1b724322adc0b8cc0a90 # v1.7.0
+        with:
+          xcode-version: latest
+
+      - name: Install Node modules
         run: npm ci || npm ci
 
-      - name: Install applesimutils
+      - name: Unpack signed Catalyst app
         run: |
-          brew tap wix/brew
-          brew trust wix/brew
-          brew install applesimutils
+          directory=ios/build/catalyst-e2e/Build/Products/Release-maccatalyst
+          mkdir -p "$directory"
+          tar -xzf "$RUNNER_TEMP/BlueWallet.app.tar.gz" -C "$directory"
 
-      - name: Restore simulator app
+      - name: Verify signed Catalyst app
         run: |
-          mkdir -p ios/build/Build/Products/Release-iphonesimulator
-          tar -xzf "$RUNNER_TEMP/BlueWallet.app.tar.gz" -C ios/build/Build/Products/Release-iphonesimulator
+          directory=ios/build/catalyst-e2e/Build/Products/Release-maccatalyst
+          codesign --verify --deep --strict "$directory/BlueWallet.app"
+          test "$(/usr/libexec/PlistBuddy -c 'Print :CFBundleIdentifier' "$directory/BlueWallet.app/Contents/Info.plist")" = "$CATALYST_BUNDLE_ID"
+          git rev-parse HEAD
+          xcodebuild -version
+          sw_vers -productVersion
 
-      # Pre-boot simulator so first detox launchApp lands warm.
-      - name: Pre-boot iOS simulator
+      # XCTest UI automation needs Accessibility permission for Xcode Helper. GitHub-hosted macOS images ship with
+      # System Integrity Protection disabled, so system TCC.db is writable (same approach appium-mac2-driver uses on its CI)
+      - name: Grant Accessibility to Xcode Helper
         run: |
-          DEVICE_TYPE=$(jq -r '.devices.simulator.device.type' .detoxrc.json)
-          UDID=$(applesimutils --list --byType "$DEVICE_TYPE" | jq -r '.[0].udid // empty')
-          if [ -z "$UDID" ]; then
-            echo "ERROR: no simulator of type '$DEVICE_TYPE' found"
+          csrutil status || true
+          helper="$(xcode-select -p)/Platforms/MacOSX.platform/Developer/Library/Xcode/Agents/Xcode Helper.app/Contents/MacOS/Xcode Helper"
+          if [[ ! -f "$helper" ]]; then
+            echo "::error::Xcode Helper not found at $helper"
             exit 1
           fi
-          xcrun simctl boot "$UDID" 2>/dev/null || true
-          xcrun simctl bootstatus "$UDID" -b
-          xcrun simctl launch "$UDID" com.apple.springboard >/dev/null 2>&1 || true
+          sudo sqlite3 "/Library/Application Support/com.apple.TCC/TCC.db" <<SQL
+          INSERT OR REPLACE INTO access
+            (service, client, client_type, auth_value, auth_reason, auth_version, indirect_object_identifier, flags, last_modified)
+          VALUES
+            ('kTCCServiceAccessibility', '${helper}', 1, 2, 3, 1, 'UNUSED', 0, CAST(strftime('%s', 'now') AS INTEGER));
+          SQL
+          sudo launchctl kickstart -k system/com.apple.tccd 2>/dev/null || sudo pkill -HUP tccd || true
 
-      # Cut animations so detox sync stays steady on slow CI VMs; Reduce Motion makes reanimated skip to final value.
-      - name: Disable simulator animations
-        run: |
-          defaults write com.apple.iphonesimulator SlowMotionAnimation -bool NO
-          xcrun simctl spawn booted defaults write com.apple.Accessibility ReduceMotionEnabled -bool true
-          xcrun simctl spawn booted notifyutil -p com.apple.Accessibility.ReduceMotionStatusDidChange
+      # A disposable CI runner has nobody available to approve XCTest's system prompt.
+      - name: Enable XCTest automation on CI runner
+        run: sudo automationmodetool enable-automationmode-without-authentication
 
-      - name: Run detox tests
-        timeout-minutes: 360
-        run: |
-          npm run e2e:test:ios-release -- \
-            --record-videos failing \
-            --record-logs failing \
-            --take-screenshots failing \
-            --headless \
-            --retries 3 \
-            --reuse \
-            --artifacts-location ./artifacts
+      - name: Test the sidebar, Manage Wallets and wallet deletion
+        env:
+          E2E_RETRIES: '2'
+        run: >-
+          npm run e2e:catalyst:test --
+          --runTestsByPath tests/e2e-appium/catalyst.spec.ts tests/e2e-appium/bluewallet.spec.ts
+          -t 'sidebar lists wallets|can create wallet, reload app and it persists|can create wallet and delete wallet'
