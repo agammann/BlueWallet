@@ -36,6 +36,7 @@ jobs:
       matrix:
         include:
           - platform: ios
+            count: 2
             run: '51015877196'
             artifact: '17530162702'
             digest: 3c4cfc8b65a7682dd3890b5a71a493ed83caac056cceb3e4caf27676e62e66b4
@@ -43,6 +44,7 @@ jobs:
             directory: ios/build/Build/Products/Release-iphonesimulator
             executable: BlueWallet
           - platform: catalyst
+            count: 3
             run: '51015877278'
             artifact: '17529004209'
             digest: 9e606192898a80f583cf6d17aa63791704d64e7ececa963d987a91b87880fc7f
@@ -169,6 +171,7 @@ jobs:
           --testNamePattern '^BlueWallet UI Tests - no wallets (can create wallet, reload app and it persists\.|can create wallet and delete wallet$)'
           --record-videos failing --record-logs failing --take-screenshots failing
           --headless --retries 2 --reuse --artifacts-location ./artifacts
+          --json --outputFile artifacts/results.json
 
       # Exactly three cases; catalystSuite resets each case and each retry.
       - name: Catalyst persistence, Manage Wallets, deletion and sidebar
@@ -180,6 +183,18 @@ jobs:
           npm run e2e:catalyst:test --
           --runTestsByPath tests/e2e-appium/bluewallet.spec.ts tests/e2e-appium/catalyst.spec.ts
           -t '^(BlueWallet UI Tests - no wallets (can create wallet, reload app and it persists\.|can create wallet and delete wallet$)|Mac Catalyst menus, sidebar and file access sidebar lists wallets, offers Add and Import Wallet, and stays visible across screens$)'
+          --json --outputFile artifacts/results.json
+
+      - name: Require every selected case to pass
+        env:
+          EXPECTED_CASES: ${{ matrix.count }}
+        run: |
+          node <<'JS'
+          const report = require('./artifacts/results.json');
+          if (report.numPassedTests !== Number(process.env.EXPECTED_CASES) || report.numFailedTests !== 0) {
+            throw new Error('The selected Apple cases did not all execute and pass');
+          }
+          JS
 
       # Preserve SecretsHidden/media guards and the existing harness redactor.
       # Stage only redacted text and harness-produced images/video, never app containers.
