@@ -87,10 +87,33 @@ jobs:
           test "$(uname -m)" = "$EXPECTED_ARCH"
         env:
           EXPECTED_ARCH: ${{ matrix.arch }}
+      - name: Locate npm download cache
+        id: npm-cache-path
+        run: |
+          echo "path=$(npm config get cache)/_cacache" >> "$GITHUB_OUTPUT"
+      - name: Restore npm download cache
+        id: npm-cache-restore
+        uses: actions/cache/restore@caa296126883cff596d87d8935842f9db880ef25
+        continue-on-error: true
+        with:
+          path: ${{ steps.npm-cache-path.outputs.path }}
+          key: npm-downloads-${{ runner.os }}-${{ runner.arch }}-node24.22.3-${{ hashFiles('package-lock.json') }}-v1
 
       - name: Install locked Node dependencies
         id: dependencies
         run: npm ci
+      - name: Checkpoint successful npm downloads
+        id: npm-cache-save
+        if: success() && steps.npm-cache-restore.outputs.cache-hit != 'true'
+        continue-on-error: true
+        uses: actions/cache/save@caa296126883cff596d87d8935842f9db880ef25
+        with:
+          path: ${{ steps.npm-cache-path.outputs.path }}
+          key: npm-downloads-${{ runner.os }}-${{ runner.arch }}-node24.22.3-${{ hashFiles('package-lock.json') }}-v1
+      - name: Report optional npm cache issue
+        if: steps.npm-cache-save.outcome == 'failure' || steps.npm-cache-restore.outcome == 'failure'
+        run: |
+          echo "::warning::Optional npm download cache unavailable; installation and test checks remain mandatory."
 
       - name: Verify artifact provenance and ZIP digest
         env:
@@ -152,7 +175,7 @@ jobs:
           test -n "$udid"
           xcrun simctl boot "$udid" || test "$(xcrun simctl list devices booted -j | jq --arg id "$udid" '[.devices[][] | select(.udid == $id)] | length')" = 1
           xcrun simctl bootstatus "$udid" -b
-          xcrun simctl launch "$udid" com.apple.springboard
+          xcrun simctl launch "$udid" com.apple.springboard >/dev/null 2>&1 || true
           defaults write com.apple.iphonesimulator SlowMotionAnimation -bool NO
           xcrun simctl spawn "$udid" defaults write com.apple.Accessibility ReduceMotionEnabled -bool true
           xcrun simctl spawn "$udid" notifyutil -p com.apple.Accessibility.ReduceMotionStatusDidChange
@@ -179,7 +202,7 @@ jobs:
         env:
           CI: ''
         run: >-
-          npm run e2e:test:ios-release -- --testPathPattern 'tests/e2e/bluewallet.spec.js$' --testNamePattern '^BlueWallet UI Tests - no wallets (can create wallet, reload app and it persists\.|can create wallet and delete wallet$)' --record-videos failing --record-logs failing --take-screenshots failing --headless --retries 2 --reuse --artifacts-location ./artifacts --json --outputFile artifacts/results.json
+          npm run e2e:test:ios-release -- --runTestsByPath tests/e2e/bluewallet.spec.js --testNamePattern '^BlueWallet UI Tests - no wallets \(can create wallet, reload app and it persists\\.\|can create wallet and delete wallet$\)' --record-videos failing --record-logs failing --take-screenshots failing --headless --retries 2 --reuse --artifacts-location ./artifacts --json --outputFile artifacts/results.json
 
       # Exactly three cases; catalystSuite resets each case and each retry.
       - name: Catalyst persistence, Manage Wallets, deletion and sidebar
@@ -307,9 +330,32 @@ jobs:
         with:
           ruby-version: 3.4.13
           bundler-cache: true
+      - name: Locate npm download cache
+        id: npm-cache-path
+        run: |
+          echo "path=$(npm config get cache)/_cacache" >> "$GITHUB_OUTPUT"
+      - name: Restore npm download cache
+        id: npm-cache-restore
+        uses: actions/cache/restore@caa296126883cff596d87d8935842f9db880ef25
+        continue-on-error: true
+        with:
+          path: ${{ steps.npm-cache-path.outputs.path }}
+          key: npm-downloads-${{ runner.os }}-${{ runner.arch }}-node24.22.3-${{ hashFiles('package-lock.json') }}-v1
       - name: Install locked Node dependencies
         id: dependencies
         run: npm ci
+      - name: Checkpoint successful npm downloads
+        id: npm-cache-save
+        if: success() && steps.npm-cache-restore.outputs.cache-hit != 'true'
+        continue-on-error: true
+        uses: actions/cache/save@caa296126883cff596d87d8935842f9db880ef25
+        with:
+          path: ${{ steps.npm-cache-path.outputs.path }}
+          key: npm-downloads-${{ runner.os }}-${{ runner.arch }}-node24.22.3-${{ hashFiles('package-lock.json') }}-v1
+      - name: Report optional npm cache issue
+        if: steps.npm-cache-save.outcome == 'failure' || steps.npm-cache-restore.outcome == 'failure'
+        run: |
+          echo "::warning::Optional npm download cache unavailable; installation and test checks remain mandatory."
       - name: Cache CocoaPods
         uses: actions/cache@caa296126883cff596d87d8935842f9db880ef25
         with:
@@ -401,6 +447,18 @@ jobs:
           }
           build || build
         timeout-minutes: 180
+      - name: Checkpoint successful simulator compiler cache
+        id: ccache-save
+        if: success() && steps.ccache.outputs.cache-hit != 'true'
+        continue-on-error: true
+        uses: actions/cache/save@caa296126883cff596d87d8935842f9db880ef25
+        with:
+          path: ${{ runner.temp }}/ccache-9094
+          key: ${{ steps.ccache.outputs.cache-primary-key }}
+      - name: Report optional compiler cache issue
+        if: steps.ccache-save.outcome == 'failure'
+        run: |
+          echo "::warning::Optional compiler cache save failed; native verification and tests remain mandatory."
       - name: ccache stats
         if: always()
         run: ccache -s || true
@@ -431,14 +489,14 @@ jobs:
           test -n "$udid"
           xcrun simctl boot "$udid" || test "$(xcrun simctl list devices booted -j | jq --arg id "$udid" '[.devices[][] | select(.udid == $id)] | length')" = 1
           xcrun simctl bootstatus "$udid" -b
-          xcrun simctl launch "$udid" com.apple.springboard
+          xcrun simctl launch "$udid" com.apple.springboard >/dev/null 2>&1 || true
           defaults write com.apple.iphonesimulator SlowMotionAnimation -bool NO
           xcrun simctl spawn "$udid" defaults write com.apple.Accessibility ReduceMotionEnabled -bool true
           xcrun simctl spawn "$udid" notifyutil -p com.apple.Accessibility.ReduceMotionStatusDidChange
       - name: Combined-source iOS unfunded persistence, privacy and deletion
         env:
           CI: ""
-        run: npm run e2e:test:ios-release -- --testPathPattern 'tests/e2e/bluewallet.spec.js$' --testNamePattern '^BlueWallet UI Tests - no wallets (can create wallet, reload app and it persists\.|can create wallet and delete wallet$)' --record-videos failing --record-logs failing --take-screenshots failing --headless --retries 2 --reuse --artifacts-location ./artifacts --json --outputFile artifacts/results.json
+        run: npm run e2e:test:ios-release -- --runTestsByPath tests/e2e/bluewallet.spec.js --testNamePattern '^BlueWallet UI Tests - no wallets \(can create wallet, reload app and it persists\\.\|can create wallet and delete wallet$\)' --record-videos failing --record-logs failing --take-screenshots failing --headless --retries 2 --reuse --artifacts-location ./artifacts --json --outputFile artifacts/results.json
       - name: Require every selected case to pass
         env:
           EXPECTED_CASES: "2"
