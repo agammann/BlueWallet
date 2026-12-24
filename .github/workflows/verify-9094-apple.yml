@@ -1,19 +1,20 @@
-name: Validate original 9094 Apple artifacts
+name: Validate original and combined 9094 Apple sources
 on:
   push:
-    branches: [ci/validate-9094-apple]
+    branches: [ ci/validate-9094-apple ]
   pull_request:
-    paths: [.github/workflows/verify-9094-apple.yml]
+    paths: [ .github/workflows/verify-9094-apple.yml ]
   workflow_dispatch:
 
 permissions:
   contents: read
   actions: read
 
-# These artifacts validate original #9094, not the combined candidate on this branch.
-# For candidate validation, replace SOURCE_SHA and both run/artifact/digest pins together
-# after matching native builds. Never reuse an old binary with new application sources.
+# Artifact matrix validates original #9094; combined-ios builds and tests github.sha.
+# Combined Catalyst still needs a matching maintainer-generated signed artifact.
 env:
+  # Original artifact jobs are pinned to #9094. The separate combined-ios job builds github.sha.
+  # Combined Catalyst still requires a matching maintainer-generated signed artifact.
   SOURCE_SHA: 115ca29c42f7ed672f68c9a80002aad6c7f34dbc
 
 concurrency:
@@ -22,12 +23,10 @@ concurrency:
 
 jobs:
   apple:
-    name: ${{ matrix.platform }} unfunded wallet flows
+    name: "Original #9094 ${{ matrix.platform }} unfunded flows"
     if: >-
-      github.repository == 'agammann/BlueWallet' &&
-      (github.event_name != 'pull_request' ||
-      github.event.pull_request.head.repo.full_name == 'agammann/BlueWallet')
-    runs-on: macos-26
+      github.repository == 'agammann/BlueWallet' && (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == 'agammann/BlueWallet')
+    runs-on: ${{ matrix.runner }}
     # Three 35-minute attempts need 105 minutes before setup and diagnostics.
     # This is GitHub's maximum; not every selected case can exhaust every ceiling.
     timeout-minutes: 360
@@ -43,6 +42,8 @@ jobs:
             bundle: io.bluewallet.bluewallet
             directory: ios/build/Build/Products/Release-iphonesimulator
             executable: BlueWallet
+            runner: macos-26-intel
+            arch: x86_64
           - platform: catalyst
             count: 3
             run: '51015877278'
@@ -51,6 +52,8 @@ jobs:
             bundle: io.bluewallet.bluewallet.e2e
             directory: ios/build/catalyst-e2e/Build/Products/Release-maccatalyst
             executable: Contents/MacOS/BlueWallet
+            runner: macos-26
+            arch: arm64
     defaults:
       run:
         shell: bash
@@ -81,7 +84,9 @@ jobs:
           mkdir -p diagnostics
           { git rev-parse HEAD; uname -m; sw_vers; xcodebuild -version; } > diagnostics/environment.txt
           test "$(git rev-parse HEAD)" = "$SOURCE_SHA"
-          test "$(uname -m)" = arm64
+          test "$(uname -m)" = "$EXPECTED_ARCH"
+        env:
+          EXPECTED_ARCH: ${{ matrix.arch }}
 
       - name: Install locked Node dependencies
         id: dependencies
@@ -114,6 +119,7 @@ jobs:
           EXECUTABLE: ${{ matrix.executable }}
           EXPECTED_BUNDLE: ${{ matrix.bundle }}
           PLATFORM: ${{ matrix.platform }}
+          EXPECTED_ARCH: ${{ matrix.arch }}
         run: |
           mkdir -p "$APP_DIRECTORY"
           tar -xzf "$RUNNER_TEMP/BlueWallet.app.tar.gz" -C "$APP_DIRECTORY"
@@ -125,8 +131,15 @@ jobs:
             plist="$app/Contents/Info.plist"
           fi
           test "$(/usr/libexec/PlistBuddy -c 'Print :CFBundleIdentifier' "$plist")" = "$EXPECTED_BUNDLE"
-          lipo -verify_arch arm64 "$app/$EXECUTABLE"
+          lipo -verify_arch "$EXPECTED_ARCH" "$app/$EXECUTABLE"
           lipo -archs "$app/$EXECUTABLE" > diagnostics/architectures.txt
+          find "$app" -type f -print0 | while IFS= read -r -d '' binary; do
+            if file -b "$binary" | grep -q '^Mach-O'; then
+              lipo -verify_arch "$EXPECTED_ARCH" "$binary"
+              printf '%s: ' "$binary" >> diagnostics/architectures.txt
+              lipo -archs "$binary" >> diagnostics/architectures.txt
+            fi
+          done
 
       - name: Prepare iOS simulator
         if: matrix.platform == 'ios'
@@ -166,12 +179,7 @@ jobs:
         env:
           CI: ''
         run: >-
-          npm run e2e:test:ios-release --
-          --testPathPattern 'tests/e2e/bluewallet.spec.js$'
-          --testNamePattern '^BlueWallet UI Tests - no wallets (can create wallet, reload app and it persists\.|can create wallet and delete wallet$)'
-          --record-videos failing --record-logs failing --take-screenshots failing
-          --headless --retries 2 --reuse --artifacts-location ./artifacts
-          --json --outputFile artifacts/results.json
+          npm run e2e:test:ios-release -- --testPathPattern 'tests/e2e/bluewallet.spec.js$' --testNamePattern '^BlueWallet UI Tests - no wallets (can create wallet, reload app and it persists\.|can create wallet and delete wallet$)' --record-videos failing --record-logs failing --take-screenshots failing --headless --retries 2 --reuse --artifacts-location ./artifacts --json --outputFile artifacts/results.json
 
       # Exactly three cases; catalystSuite resets each case and each retry.
       - name: Catalyst persistence, Manage Wallets, deletion and sidebar
@@ -180,19 +188,29 @@ jobs:
           CATALYST_BUNDLE_ID: io.bluewallet.bluewallet.e2e
           E2E_RETRIES: '2'
         run: >-
-          npm run e2e:catalyst:test --
-          --runTestsByPath tests/e2e-appium/bluewallet.spec.ts tests/e2e-appium/catalyst.spec.ts
-          -t '^(BlueWallet UI Tests - no wallets (can create wallet, reload app and it persists\.|can create wallet and delete wallet$)|Mac Catalyst menus, sidebar and file access sidebar lists wallets, offers Add and Import Wallet, and stays visible across screens$)'
-          --json --outputFile artifacts/results.json
-
+          npm run e2e:catalyst:test -- --runTestsByPath tests/e2e-appium/bluewallet.spec.ts tests/e2e-appium/catalyst.spec.ts -t '^(BlueWallet UI Tests - no wallets (can create wallet, reload app and it persists\.|can create wallet and delete wallet$)|Mac Catalyst menus, sidebar and file access sidebar lists wallets, offers Add and Import Wallet, and stays visible across screens$)' --json --outputFile artifacts/results.json
       - name: Require every selected case to pass
         env:
           EXPECTED_CASES: ${{ matrix.count }}
+          VALIDATION_SCOPE: original-9094-${{ matrix.platform }}
         run: |
           node <<'JS'
+          const fs = require('fs'), cp = require('child_process');
           const report = require('./artifacts/results.json');
           if (report.numPassedTests !== Number(process.env.EXPECTED_CASES) || report.numFailedTests !== 0) {
             throw new Error('The selected Apple cases did not all execute and pass');
+          }
+          const git = (...args) => cp.execFileSync('git', args, { encoding: 'utf8' }).trim();
+          fs.mkdirSync('evidence', { recursive: true });
+          fs.writeFileSync('evidence/results.json', JSON.stringify({
+            scope: process.env.VALIDATION_SCOPE, source_sha: git('rev-parse', 'HEAD'),
+            source_tree: git('rev-parse', 'HEAD^{tree}'), workflow_sha: process.env.GITHUB_SHA,
+            runner_arch: cp.execFileSync('uname', ['-m'], { encoding: 'utf8' }).trim(),
+            passed: report.numPassedTests, failed: report.numFailedTests,
+            tests: report.testResults.flatMap(s => s.assertionResults.filter(t => t.status === 'passed').map(t => t.fullName)),
+          }, null, 2) + '\n');
+          for (const name of ['environment.txt', 'architectures.txt']) {
+            if (fs.existsSync('diagnostics/' + name)) fs.copyFileSync('diagnostics/' + name, 'evidence/' + name);
           }
           JS
 
@@ -231,4 +249,258 @@ jobs:
           name: validate-9094-${{ matrix.platform }}-${{ github.run_id }}-${{ github.run_attempt }}
           path: diagnostics/
           if-no-files-found: warn
+          retention-days: 7
+      - name: Upload scoped success evidence
+        if: success()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          name: original-9094-${{ matrix.platform }}-evidence-${{ github.run_id }}-${{ github.run_attempt }}
+          path: evidence/
+          if-no-files-found: error
+          retention-days: 7
+  combined-ios:
+    name: Combined workflow source — fresh unsigned iOS simulator
+    if: github.repository == 'agammann/BlueWallet' && (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == 'agammann/BlueWallet')
+    runs-on: macos-26-intel
+    timeout-minutes: 360
+    env:
+      SOURCE_SHA: ${{ github.sha }}
+      BUILD_CONFIGURATION: Release
+      CCACHE_MAXSIZE: 2G
+      SKIP_APP_STORE_CONNECT_AUTH: "1"
+      CODE_SIGNING_ALLOWED: NO
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - name: Check out immutable combined workflow commit
+        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+          fetch-depth: 0
+      - name: Setup Node.js
+        uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38
+        with:
+          node-version: 24
+          cache: npm
+      - name: Set npm version
+        working-directory: ${{ runner.temp }}
+        run: npm install --global npm@12.2.3
+      - name: Setup Xcode
+        uses: maxim-lobanov/setup-xcode@ed7a3b1fda3918c0306d1b724322adc0b8cc0a90
+        with:
+          xcode-version: latest
+      - name: Verify immutable combined source and Intel runner
+        run: |
+          mkdir -p diagnostics evidence
+          { git rev-parse HEAD; git rev-parse HEAD^{tree}; uname -m; sw_vers; xcodebuild -version; } > diagnostics/environment.txt
+          test "$(git rev-parse HEAD)" = "$SOURCE_SHA"
+          test "$SOURCE_SHA" = "$GITHUB_SHA"
+          test "$(uname -m)" = x86_64
+          for ancestor in 115ca29c42f7ed672f68c9a80002aad6c7f34dbc 2a17fc3951020dfe9df73962fbbe9130ef6ae5a5 f6216f99f222deae10d4ede01a4e15b6a4cd8dd8; do
+            git merge-base --is-ancestor "$ancestor" HEAD
+          done
+          echo "CCACHE_DIR=$RUNNER_TEMP/ccache-9094" >> "$GITHUB_ENV"
+      - name: Setup Ruby
+        uses: ruby/setup-ruby@145243922b4465b78e04dd66294782c7de45901f
+        with:
+          ruby-version: 3.4.13
+          bundler-cache: true
+      - name: Install locked Node dependencies
+        id: dependencies
+        run: npm ci
+      - name: Cache CocoaPods
+        uses: actions/cache@caa296126883cff596d87d8935842f9db880ef25
+        with:
+          path: |
+            ~/Library/Caches/CocoaPods
+            ~/.cocoapods/repos
+          key: ${{ runner.os }}-${{ runner.arch }}-pods-9094-${{ hashFiles('ios/Podfile.lock') }}
+          restore-keys: ${{ runner.os }}-${{ runner.arch }}-pods-9094-
+      - name: Install ccache
+        run: brew install ccache
+      - name: Restore ccache
+        id: ccache
+        uses: actions/cache/restore@caa296126883cff596d87d8935842f9db880ef25
+        with:
+          path: ${{ runner.temp }}/ccache-9094
+          key: ${{ runner.os }}-${{ runner.arch }}-ccache-9094-${{ github.sha }}
+          restore-keys: ${{ runner.os }}-${{ runner.arch }}-ccache-9094-
+      - name: Delete extension targets
+        run: |
+          bundle exec ruby <<'RUBY'
+          require 'xcodeproj'
+
+          project_path = 'ios/BlueWallet.xcodeproj'
+          project = Xcodeproj::Project.open(project_path)
+
+          target_names = %w[WidgetsExtension Stickers QuickLookPreview QuickLookThumbnail]
+          embed_phase_names = ['Embed Watch Content', 'Embed Foundation Extensions']
+          removed_any = false
+
+          target_names.each do |target_name|
+            target = project.targets.find { |t| t.name == target_name }
+            next unless target
+
+            puts "Removing target #{target_name}"
+            target.dependencies.each(&:remove_from_project)
+            target.build_phases.each(&:remove_from_project)
+            project.targets.delete(target)
+            removed_any = true
+          end
+
+          main_target = project.targets.find { |t| t.name == 'BlueWallet' }
+          if main_target
+            main_target.build_phases.select { |phase| embed_phase_names.include?(phase.display_name) }.each do |phase|
+              puts "Removing build phase #{phase.display_name}"
+              phase.remove_from_project
+              main_target.build_phases.delete(phase)
+              removed_any = true
+            end
+          end
+
+          if removed_any
+            project.save
+            puts 'Extension and watch target references removed'
+          else
+            puts 'No extension or watch targets found'
+          end
+          RUBY
+      - name: Remove extension schemes
+        run: |
+          rm -f ios/BlueWallet.xcodeproj/xcshareddata/xcschemes/WidgetsExtension.xcscheme
+          rm -f ios/BlueWallet.xcodeproj/xcshareddata/xcschemes/Stickers.xcscheme
+      - name: Install CocoaPods dependencies
+        env:
+          RCT_USE_RN_DEP: "1"
+          RCT_USE_PREBUILT_RNCORE: "1"
+          USE_CCACHE: "1"
+          SKIP_APP_STORE_CONNECT_AUTH: "1"
+        run: bundle exec fastlane ios install_pods || bundle exec fastlane ios install_pods
+      - name: Reset ccache stats
+        run: ccache -z || true
+      - name: Build iOS simulator app
+        working-directory: ios
+        env:
+          RCT_NO_LAUNCH_PACKAGER: "1"
+        run: |
+          set -eo pipefail
+          export CCACHE_BINARY="$(command -v ccache)"
+          mkdir -p ../artifacts
+          build() {
+            xcodebuild \
+              -workspace BlueWallet.xcworkspace -scheme BlueWallet \
+              -configuration "$BUILD_CONFIGURATION" -sdk iphonesimulator \
+              -destination 'generic/platform=iOS Simulator' -derivedDataPath build \
+              ARCHS=x86_64 ONLY_ACTIVE_ARCH=YES \
+              CODE_SIGNING_ALLOWED=NO CODE_SIGNING_REQUIRED=NO CODE_SIGN_IDENTITY= \
+              DEVELOPMENT_TEAM= PROVISIONING_PROFILE_SPECIFIER= \
+              CLANG_ENABLE_EXPLICIT_MODULES=NO SWIFT_ENABLE_EXPLICIT_MODULES=NO \
+              -quiet build 2>&1 | tee ../artifacts/simulator-build.log
+          }
+          build || build
+        timeout-minutes: 180
+      - name: ccache stats
+        if: always()
+        run: ccache -s || true
+      - name: Verify fresh unsigned simulator app and provenance
+        run: |
+          app=ios/build/Build/Products/Release-iphonesimulator/BlueWallet.app
+          test -d "$app"
+          test "$(/usr/libexec/PlistBuddy -c 'Print :CFBundleIdentifier' "$app/Info.plist")" = io.bluewallet.bluewallet
+          lipo -verify_arch x86_64 "$app/BlueWallet"
+          xcrun vtool -show-build "$app/BlueWallet" > evidence/build-platform.txt
+          grep -q 'platform IOSSIMULATOR' evidence/build-platform.txt
+          find "$app" -type f -print0 | while IFS= read -r -d '' binary; do
+            if file -b "$binary" | grep -q '^Mach-O'; then
+              lipo -verify_arch x86_64 "$binary"
+              printf '%s: ' "$binary" >> diagnostics/architectures.txt
+              lipo -archs "$binary" >> diagnostics/architectures.txt
+            fi
+          done
+          shasum -a 256 "$app/BlueWallet" > evidence/simulator-executable.sha256
+          printf 'source=%s\nworkflow=%s\nCODE_SIGNING_ALLOWED=NO\nARCHS=x86_64\n' "$SOURCE_SHA" "$GITHUB_SHA" > evidence/build-provenance.txt
+      - name: Prepare iOS simulator
+        run: |
+          brew tap wix/brew
+          brew trust wix/brew
+          brew install applesimutils
+          device_type=$(jq -r '.devices.simulator.device.type' .detoxrc.json)
+          udid=$(applesimutils --list --byType "$device_type" | jq -r '.[0].udid // empty')
+          test -n "$udid"
+          xcrun simctl boot "$udid" || test "$(xcrun simctl list devices booted -j | jq --arg id "$udid" '[.devices[][] | select(.udid == $id)] | length')" = 1
+          xcrun simctl bootstatus "$udid" -b
+          xcrun simctl launch "$udid" com.apple.springboard
+          defaults write com.apple.iphonesimulator SlowMotionAnimation -bool NO
+          xcrun simctl spawn "$udid" defaults write com.apple.Accessibility ReduceMotionEnabled -bool true
+          xcrun simctl spawn "$udid" notifyutil -p com.apple.Accessibility.ReduceMotionStatusDidChange
+      - name: Combined-source iOS unfunded persistence, privacy and deletion
+        env:
+          CI: ""
+        run: npm run e2e:test:ios-release -- --testPathPattern 'tests/e2e/bluewallet.spec.js$' --testNamePattern '^BlueWallet UI Tests - no wallets (can create wallet, reload app and it persists\.|can create wallet and delete wallet$)' --record-videos failing --record-logs failing --take-screenshots failing --headless --retries 2 --reuse --artifacts-location ./artifacts --json --outputFile artifacts/results.json
+      - name: Require every selected case to pass
+        env:
+          EXPECTED_CASES: "2"
+          VALIDATION_SCOPE: combined-ios
+        run: |
+          node <<'JS'
+          const fs = require('fs'), cp = require('child_process');
+          const report = require('./artifacts/results.json');
+          if (report.numPassedTests !== Number(process.env.EXPECTED_CASES) || report.numFailedTests !== 0) {
+            throw new Error('The selected Apple cases did not all execute and pass');
+          }
+          const git = (...args) => cp.execFileSync('git', args, { encoding: 'utf8' }).trim();
+          fs.mkdirSync('evidence', { recursive: true });
+          fs.writeFileSync('evidence/results.json', JSON.stringify({
+            scope: process.env.VALIDATION_SCOPE, source_sha: git('rev-parse', 'HEAD'),
+            source_tree: git('rev-parse', 'HEAD^{tree}'), workflow_sha: process.env.GITHUB_SHA,
+            runner_arch: cp.execFileSync('uname', ['-m'], { encoding: 'utf8' }).trim(),
+            passed: report.numPassedTests, failed: report.numFailedTests,
+            tests: report.testResults.flatMap(s => s.assertionResults.filter(t => t.status === 'passed').map(t => t.fullName)),
+          }, null, 2) + '\n');
+          for (const name of ['environment.txt', 'architectures.txt']) {
+            if (fs.existsSync('diagnostics/' + name)) fs.copyFileSync('diagnostics/' + name, 'evidence/' + name);
+          }
+          JS
+      - name: Stage redacted failure or cancellation diagnostics
+        if: (failure() || cancelled()) && steps.dependencies.outcome == 'success'
+        timeout-minutes: 5
+        run: |
+          node <<'JS'
+          const fs = require('fs'), path = require('path'), ts = require('typescript');
+          require.extensions['.ts'] = (module, filename) => module._compile(ts.transpileModule(
+            fs.readFileSync(filename, 'utf8'), { compilerOptions: { module: ts.ModuleKind.CommonJS, esModuleInterop: true } }
+          ).outputText, filename);
+          const { redactSecrets, secretValues } = require('./tests/e2e-appium/redact.ts');
+          const secrets = secretValues();
+          function stage(from, to) {
+            if (!fs.existsSync(from)) return;
+            fs.mkdirSync(to, { recursive: true });
+            for (const entry of fs.readdirSync(from, { withFileTypes: true })) {
+              const source = path.join(from, entry.name), target = path.join(to, entry.name);
+              if (entry.isDirectory()) stage(source, target);
+              else if (entry.isFile() && /\.(log|txt|xml|json|ips|crash|html)$/.test(entry.name)) {
+                fs.writeFileSync(target, redactSecrets(fs.readFileSync(source, 'utf8'), secrets));
+              } else if (entry.isFile() && /\.(png|mp4)$/.test(entry.name)) fs.copyFileSync(source, target);
+            }
+          }
+          stage('artifacts', 'diagnostics/tests');
+          JS
+      - name: Upload failure or cancellation diagnostics
+        if: failure() || cancelled()
+        timeout-minutes: 5
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          name: combined-9094-ios-diagnostics-${{ github.run_id }}-${{ github.run_attempt }}
+          path: diagnostics/
+          if-no-files-found: warn
+          retention-days: 7
+      - name: Upload scoped success evidence
+        if: success()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          name: combined-9094-ios-evidence-${{ github.run_id }}-${{ github.run_attempt }}
+          path: evidence/
+          if-no-files-found: error
           retention-days: 7
