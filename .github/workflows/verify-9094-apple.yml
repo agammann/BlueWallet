@@ -131,11 +131,11 @@ jobs:
             plist="$app/Contents/Info.plist"
           fi
           test "$(/usr/libexec/PlistBuddy -c 'Print :CFBundleIdentifier' "$plist")" = "$EXPECTED_BUNDLE"
-          lipo -verify_arch "$EXPECTED_ARCH" "$app/$EXECUTABLE"
+          lipo "$app/$EXECUTABLE" -verify_arch "$EXPECTED_ARCH"
           lipo -archs "$app/$EXECUTABLE" > diagnostics/architectures.txt
           find "$app" -type f -print0 | while IFS= read -r -d '' binary; do
             if file -b "$binary" | grep -q '^Mach-O'; then
-              lipo -verify_arch "$EXPECTED_ARCH" "$binary"
+              lipo "$binary" -verify_arch "$EXPECTED_ARCH"
               printf '%s: ' "$binary" >> diagnostics/architectures.txt
               lipo -archs "$binary" >> diagnostics/architectures.txt
             fi
@@ -409,12 +409,12 @@ jobs:
           app=ios/build/Build/Products/Release-iphonesimulator/BlueWallet.app
           test -d "$app"
           test "$(/usr/libexec/PlistBuddy -c 'Print :CFBundleIdentifier' "$app/Info.plist")" = io.bluewallet.bluewallet
-          lipo -verify_arch x86_64 "$app/BlueWallet"
+          lipo "$app/BlueWallet" -verify_arch x86_64
           xcrun vtool -show-build "$app/BlueWallet" > evidence/build-platform.txt
           grep -q 'platform IOSSIMULATOR' evidence/build-platform.txt
           find "$app" -type f -print0 | while IFS= read -r -d '' binary; do
             if file -b "$binary" | grep -q '^Mach-O'; then
-              lipo -verify_arch x86_64 "$binary"
+              lipo "$binary" -verify_arch x86_64
               printf '%s: ' "$binary" >> diagnostics/architectures.txt
               lipo -archs "$binary" >> diagnostics/architectures.txt
             fi
