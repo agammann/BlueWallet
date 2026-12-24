@@ -1,80 +1,152 @@
-name: Verify Catalyst wallet list on macOS 26
+name: Validate original 9094 Apple artifacts
 on:
   push:
-    branches: [ci/verify-9094-apple]
+    branches: [ci/validate-9094-apple]
+  pull_request:
+    paths: [.github/workflows/verify-9094-apple.yml]
+  workflow_dispatch:
 
 permissions:
   contents: read
   actions: read
 
-# Test the existing signed Catalyst build from BlueWallet PR 9094.
-# No private wallet fixtures, signing credentials or release steps.
+# These artifacts validate original #9094, not the combined candidate on this branch.
+# For candidate validation, replace SOURCE_SHA and both run/artifact/digest pins together
+# after matching native builds. Never reuse an old binary with new application sources.
+env:
+  SOURCE_SHA: 115ca29c42f7ed672f68c9a80002aad6c7f34dbc
+
+concurrency:
+  group: validate-9094-apple-${{ github.ref }}
+  cancel-in-progress: true
+
 jobs:
-  catalyst:
-    name: Mac Catalyst wallet list and management
-    if: github.repository == 'agammann/BlueWallet'
+  apple:
+    name: ${{ matrix.platform }} unfunded wallet flows
+    if: >-
+      github.repository == 'agammann/BlueWallet' &&
+      (github.event_name != 'pull_request' ||
+      github.event.pull_request.head.repo.full_name == 'agammann/BlueWallet')
     runs-on: macos-26
-    timeout-minutes: 90
-    env:
-      CATALYST_BUNDLE_ID: io.bluewallet.bluewallet.e2e
+    # Three 35-minute attempts need 105 minutes before setup and diagnostics.
+    # This is GitHub's maximum; not every selected case can exhaust every ceiling.
+    timeout-minutes: 360
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - platform: ios
+            run: '51015877196'
+            artifact: '17530162702'
+            digest: 3c4cfc8b65a7682dd3890b5a71a493ed83caac056cceb3e4caf27676e62e66b4
+            bundle: io.bluewallet.bluewallet
+            directory: ios/build/Build/Products/Release-iphonesimulator
+            executable: BlueWallet
+          - platform: catalyst
+            run: '51015877278'
+            artifact: '17529004209'
+            digest: 9e606192898a80f583cf6d17aa63791704d64e7ececa963d987a91b87880fc7f
+            bundle: io.bluewallet.bluewallet.e2e
+            directory: ios/build/catalyst-e2e/Build/Products/Release-maccatalyst
+            executable: Contents/MacOS/BlueWallet
+    defaults:
+      run:
+        shell: bash
     steps:
-      - name: Download and verify the Catalyst app from BlueWallet run 51015877278
-        env:
-          GH_TOKEN: ${{ github.token }}
-        working-directory: ${{ runner.temp }}
-        run: |
-          gh api repos/BlueWallet/BlueWallet/actions/artifacts/17529004209/zip > app.zip
-          echo '9e606192898a80f583cf6d17aa63791704d64e7ececa963d987a91b87880fc7f  app.zip' | shasum -a 256 -c -
-          unzip -q app.zip BlueWallet.app.tar.gz
-      - name: Check out the tested revision
-        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
+      - name: Check out the exact artifact source
+        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
         with:
-          ref: 115ca29c42f7ed672f68c9a80002aad6c7f34dbc
+          ref: ${{ env.SOURCE_SHA }}
           persist-credentials: false
 
       - name: Setup Node.js
         uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38 # v6.5.0
         with:
           node-version: 24
-          cache: 'npm'
+          cache: npm
 
       - name: Set npm version
         working-directory: ${{ runner.temp }}
-        run: npm install --global npm@12.2.2
+        run: npm install --global npm@12.2.3
 
       - name: Setup Xcode
         uses: maxim-lobanov/setup-xcode@ed7a3b1fda3918c0306d1b724322adc0b8cc0a90 # v1.7.0
         with:
           xcode-version: latest
 
-      - name: Install Node modules
-        run: npm ci || npm ci
-
-      - name: Unpack signed Catalyst app
+      - name: Record execution environment
         run: |
-          directory=ios/build/catalyst-e2e/Build/Products/Release-maccatalyst
-          mkdir -p "$directory"
-          tar -xzf "$RUNNER_TEMP/BlueWallet.app.tar.gz" -C "$directory"
+          mkdir -p diagnostics
+          { git rev-parse HEAD; uname -m; sw_vers; xcodebuild -version; } > diagnostics/environment.txt
+          test "$(git rev-parse HEAD)" = "$SOURCE_SHA"
+          test "$(uname -m)" = arm64
 
-      - name: Verify signed Catalyst app
-        run: |
-          directory=ios/build/catalyst-e2e/Build/Products/Release-maccatalyst
-          codesign --verify --deep --strict "$directory/BlueWallet.app"
-          test "$(/usr/libexec/PlistBuddy -c 'Print :CFBundleIdentifier' "$directory/BlueWallet.app/Contents/Info.plist")" = "$CATALYST_BUNDLE_ID"
-          git rev-parse HEAD
-          xcodebuild -version
-          sw_vers -productVersion
+      - name: Install locked Node dependencies
+        id: dependencies
+        run: npm ci
 
-      # XCTest UI automation needs Accessibility permission for Xcode Helper. GitHub-hosted macOS images ship with
-      # System Integrity Protection disabled, so system TCC.db is writable (same approach appium-mac2-driver uses on its CI)
-      - name: Grant Accessibility to Xcode Helper
+      - name: Verify artifact provenance and ZIP digest
+        env:
+          GH_TOKEN: ${{ github.token }}
+          ARTIFACT_ID: ${{ matrix.artifact }}
+          RUN_ID: ${{ matrix.run }}
+          ZIP_DIGEST: ${{ matrix.digest }}
         run: |
-          csrutil status || true
-          helper="$(xcode-select -p)/Platforms/MacOSX.platform/Developer/Library/Xcode/Agents/Xcode Helper.app/Contents/MacOS/Xcode Helper"
-          if [[ ! -f "$helper" ]]; then
-            echo "::error::Xcode Helper not found at $helper"
-            exit 1
+          gh api "repos/BlueWallet/BlueWallet/actions/artifacts/$ARTIFACT_ID" > diagnostics/provenance.json
+          jq -e --arg sha "$SOURCE_SHA" --arg run "$RUN_ID" --arg id "$ARTIFACT_ID" --arg digest "$ZIP_DIGEST" '
+            (.id | tostring) == $id and .expired == false and
+            (.expires_at | fromdateiso8601) > now and
+            .digest == ("sha256:" + $digest) and
+            (.workflow_run.id | tostring) == $run and
+            .workflow_run.repository_id == 117463191 and
+            .workflow_run.head_repository_id == 117463191 and
+            .workflow_run.head_sha == $sha
+          ' diagnostics/provenance.json
+          gh api "repos/BlueWallet/BlueWallet/actions/artifacts/$ARTIFACT_ID/zip" > "$RUNNER_TEMP/app.zip"
+          echo "$ZIP_DIGEST  $RUNNER_TEMP/app.zip" | shasum -a 256 -c -
+          unzip -q "$RUNNER_TEMP/app.zip" BlueWallet.app.tar.gz -d "$RUNNER_TEMP"
+
+      - name: Restore and verify the app without signing
+        env:
+          APP_DIRECTORY: ${{ matrix.directory }}
+          EXECUTABLE: ${{ matrix.executable }}
+          EXPECTED_BUNDLE: ${{ matrix.bundle }}
+          PLATFORM: ${{ matrix.platform }}
+        run: |
+          mkdir -p "$APP_DIRECTORY"
+          tar -xzf "$RUNNER_TEMP/BlueWallet.app.tar.gz" -C "$APP_DIRECTORY"
+          app="$APP_DIRECTORY/BlueWallet.app"
+          codesign --verify --deep --strict "$app"
+          plist="$app/Info.plist"
+          if [[ "$PLATFORM" == catalyst ]]; then
+            test "$EXPECTED_BUNDLE" = io.bluewallet.bluewallet.e2e
+            plist="$app/Contents/Info.plist"
           fi
+          test "$(/usr/libexec/PlistBuddy -c 'Print :CFBundleIdentifier' "$plist")" = "$EXPECTED_BUNDLE"
+          lipo -verify_arch arm64 "$app/$EXECUTABLE"
+          lipo -archs "$app/$EXECUTABLE" > diagnostics/architectures.txt
+
+      - name: Prepare iOS simulator
+        if: matrix.platform == 'ios'
+        run: |
+          brew tap wix/brew
+          brew trust wix/brew
+          brew install applesimutils
+          device_type=$(jq -r '.devices.simulator.device.type' .detoxrc.json)
+          udid=$(applesimutils --list --byType "$device_type" | jq -r '.[0].udid // empty')
+          test -n "$udid"
+          xcrun simctl boot "$udid" || test "$(xcrun simctl list devices booted -j | jq --arg id "$udid" '[.devices[][] | select(.udid == $id)] | length')" = 1
+          xcrun simctl bootstatus "$udid" -b
+          xcrun simctl launch "$udid" com.apple.springboard
+          defaults write com.apple.iphonesimulator SlowMotionAnimation -bool NO
+          xcrun simctl spawn "$udid" defaults write com.apple.Accessibility ReduceMotionEnabled -bool true
+          xcrun simctl spawn "$udid" notifyutil -p com.apple.Accessibility.ReduceMotionStatusDidChange
+
+      - name: Grant Accessibility to Xcode Helper on disposable CI
+        if: matrix.platform == 'catalyst'
+        run: |
+          helper="$(xcode-select -p)/Platforms/MacOSX.platform/Developer/Library/Xcode/Agents/Xcode Helper.app/Contents/MacOS/Xcode Helper"
+          test -f "$helper"
           sudo sqlite3 "/Library/Application Support/com.apple.TCC/TCC.db" <<SQL
           INSERT OR REPLACE INTO access
             (service, client, client_type, auth_value, auth_reason, auth_version, indirect_object_identifier, flags, last_modified)
@@ -82,15 +154,66 @@ jobs:
             ('kTCCServiceAccessibility', '${helper}', 1, 2, 3, 1, 'UNUSED', 0, CAST(strftime('%s', 'now') AS INTEGER));
           SQL
           sudo launchctl kickstart -k system/com.apple.tccd 2>/dev/null || sudo pkill -HUP tccd || true
+          sudo automationmodetool enable-automationmode-without-authentication
 
-      # A disposable CI runner has nobody available to approve XCTest's system prompt.
-      - name: Enable XCTest automation on CI runner
-        run: sudo automationmodetool enable-automationmode-without-authentication
-
-      - name: Test the sidebar, Manage Wallets and wallet deletion
+      # Exactly two real, generated/unfunded wallet cases; no mnemonic fixtures.
+      # CI='' disables this file's legacy /tmp pass markers, including on retries.
+      # GITHUB_ACTIONS and explicit headless/failure-artifact options remain enabled.
+      - name: iOS persistence, Manage Wallets, privacy and deletion
+        if: matrix.platform == 'ios'
         env:
+          CI: ''
+        run: >-
+          npm run e2e:test:ios-release --
+          --testPathPattern 'tests/e2e/bluewallet.spec.js$'
+          --testNamePattern '^BlueWallet UI Tests - no wallets (can create wallet, reload app and it persists\.|can create wallet and delete wallet$)'
+          --record-videos failing --record-logs failing --take-screenshots failing
+          --headless --retries 2 --reuse --artifacts-location ./artifacts
+
+      # Exactly three cases; catalystSuite resets each case and each retry.
+      - name: Catalyst persistence, Manage Wallets, deletion and sidebar
+        if: matrix.platform == 'catalyst'
+        env:
+          CATALYST_BUNDLE_ID: io.bluewallet.bluewallet.e2e
           E2E_RETRIES: '2'
         run: >-
           npm run e2e:catalyst:test --
-          --runTestsByPath tests/e2e-appium/catalyst.spec.ts tests/e2e-appium/bluewallet.spec.ts
-          -t 'sidebar lists wallets|can create wallet, reload app and it persists|can create wallet and delete wallet'
+          --runTestsByPath tests/e2e-appium/bluewallet.spec.ts tests/e2e-appium/catalyst.spec.ts
+          -t '^(BlueWallet UI Tests - no wallets (can create wallet, reload app and it persists\.|can create wallet and delete wallet$)|Mac Catalyst menus, sidebar and file access sidebar lists wallets, offers Add and Import Wallet, and stays visible across screens$)'
+
+      # Preserve SecretsHidden/media guards and the existing harness redactor.
+      # Stage only redacted text and harness-produced images/video, never app containers.
+      - name: Stage redacted failure or cancellation diagnostics
+        if: (failure() || cancelled()) && steps.dependencies.outcome == 'success'
+        timeout-minutes: 5
+        run: |
+          node <<'JS'
+          const fs = require('fs'), path = require('path'), ts = require('typescript');
+          require.extensions['.ts'] = (module, filename) => module._compile(ts.transpileModule(
+            fs.readFileSync(filename, 'utf8'), { compilerOptions: { module: ts.ModuleKind.CommonJS, esModuleInterop: true } }
+          ).outputText, filename);
+          const { redactSecrets, secretValues } = require('./tests/e2e-appium/redact.ts');
+          const secrets = secretValues();
+          function stage(from, to) {
+            if (!fs.existsSync(from)) return;
+            fs.mkdirSync(to, { recursive: true });
+            for (const entry of fs.readdirSync(from, { withFileTypes: true })) {
+              const source = path.join(from, entry.name), target = path.join(to, entry.name);
+              if (entry.isDirectory()) stage(source, target);
+              else if (entry.isFile() && /\.(log|txt|xml|json|ips|crash|html)$/.test(entry.name)) {
+                fs.writeFileSync(target, redactSecrets(fs.readFileSync(source, 'utf8'), secrets));
+              } else if (entry.isFile() && /\.(png|mp4)$/.test(entry.name)) fs.copyFileSync(source, target);
+            }
+          }
+          stage('artifacts', 'diagnostics/tests');
+          JS
+
+      - name: Upload failure or cancellation diagnostics
+        if: failure() || cancelled()
+        timeout-minutes: 5
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: validate-9094-${{ matrix.platform }}-${{ github.run_id }}-${{ github.run_attempt }}
+          path: diagnostics/
+          if-no-files-found: warn
+          retention-days: 7
